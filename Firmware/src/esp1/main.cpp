@@ -13,6 +13,7 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Update.h>
+#include <ESPmDNS.h>
 
 // Firmware version (bump this with each release)
 #define FIRMWARE_VERSION "1.0.0"
@@ -168,6 +169,7 @@ bool wakeOnMovement = false;            // When false, deep sleep requires hardw
 #define OTA_AP_PASSWORD "pavloff123"
 bool otaRequested = false;              // Flag set by BLE command to enter OTA mode
 bool calibrationRequested = false;      // Flag set by BLE command to trigger calibration
+int pendingDebugModeChange = -1;        // Set by BLE "DEBUG"/"DEBUGOFF": 1 = enable, 0 = disable
 
 // Blue LED heartbeat variables
 unsigned long lastLedUpdate = 0;     // Track last LED update time
@@ -193,7 +195,7 @@ void IRAM_ATTR mpuInterruptISR() {
 #define MAHONY_KI 0.0f               // Integral gain
 
 // Drift correction constants (for real-time processing)
-#define VELOCITY_DAMPING 0.95f       // Damping factor for velocity (reduces drift)
+float velocityDamping = 0.95f;       // Damping factor for velocity (reduces drift), tunable in debug mode
 #define POSITION_DAMPING 0.99f       // Damping factor for position (pulls toward zero)
 #define VELOCITY_THRESHOLD 0.01f     // Velocity threshold to zero out noise (m/s)
 
@@ -202,8 +204,9 @@ void IRAM_ATTR mpuInterruptISR() {
 #define ACCEL_MAX_G 2.0f             // Maximum acceleration clamp (in g's)
 
 // Stationary detection thresholds
-#define ACCEL_STATIONARY_THRESHOLD 0.1f   // Acceleration deviation from 1g (tight — accel is now calibrated)
-#define GYRO_STATIONARY_THRESHOLD 0.15f   // Gyroscope threshold (rad/s) for stationary detection
+// (runtime variables so they can be tuned live from WiFi debug mode)
+float stationaryAccelThreshold = 0.1f;    // Acceleration deviation from 1g (tight — accel is now calibrated)
+float stationaryGyroThreshold = 0.15f;    // Gyroscope threshold (rad/s) for stationary detection
 // Activity thresholds (used for idle sleep timer updates)
 #define ACCEL_ACTIVITY_THRESHOLD 0.2f     // Acceleration deviation from 1g to count as meaningful movement
 #define GYRO_ACTIVITY_THRESHOLD 0.35f     // Gyroscope magnitude to count as meaningful movement (rad/s)
@@ -212,7 +215,7 @@ void IRAM_ATTR mpuInterruptISR() {
 // Default values correspond to medium sensitivity (0.5)
 float repAccelThreshold = 0.3f;           // Minimum acceleration magnitude (g's) to consider active motion
 float repVelocityThreshold = 0.20f;       // Minimum velocity magnitude (m/s) to consider moving
-#define REP_MIN_DURATION_MS 500           // Minimum duration for each phase (up/down) in milliseconds
+unsigned long repMinPhaseMs = 500;       // Minimum duration for each phase (up/down) in milliseconds, tunable in debug mode
 #define REP_REST_TIMEOUT_MS 3000          // Time to reset rep counting if no motion detected
 
 // Duration tracking parameters (for vibration-based activities like treadmill)
@@ -306,12 +309,24 @@ class RepCharacteristicCallbacks: public BLECharacteristicCallbacks {
           pCharacteristic->notify();
           calibrationRequested = true;
         }
+
+        // WiFi debug mode (handled in loop() because it reboots the device)
+        if (value == "DEBUG" || value == "debug") {
+          pCharacteristic->setValue("DEBUG:ON");
+          pCharacteristic->notify();
+          pendingDebugModeChange = 1;
+        } else if (value == "DEBUGOFF" || value == "debugoff") {
+          pCharacteristic->setValue("DEBUG:OFF");
+          pCharacteristic->notify();
+          pendingDebugModeChange = 0;
+        }
       }
     }
 };
 
 // Forward declarations
 void saveWakeOnMovement(bool enabled);
+void debugEvent(const char* name, const char* details);
 
 // Handles write events to the sensitivity characteristic
 class SensitivityCharacteristicCallbacks: public BLECharacteristicCallbacks {
@@ -496,71 +511,94 @@ void flashLedCalibration() {
   }
 }
 
-void performCalibration() {
-  DEBUG_PRINTLN("\n=== Starting Gyro + Accel Calibration ===");
-  DEBUG_PRINTLN("Collecting 3000 samples...");
-  DEBUG_PRINTLN("Keep device FLAT and STATIONARY!");
-  
-  // Accumulate both gyro and accel readings
+// Calibration.
+//   includeAccel = false: gyro bias only. Gyro bias does not depend on how the
+//     device is lying, so this is safe to run automatically at any angle.
+//   includeAccel = true: also re-measure accel offsets. This assumes the device
+//     is lying FLAT (expects 0,0,1g), so it is only applied if the averaged
+//     reading actually looks flat; otherwise the old accel offsets are kept.
+//     (Auto-recalibrating accel while the sensor rested at an angle used to
+//     save offsets as large as gravity and break rep detection.)
+// The whole calibration is discarded if the device moved during sampling.
+#define CAL_SAMPLES 3000
+#define CAL_MAX_ACCEL_RANGE_G 0.08f    // max spread of |accel| allowed while sampling
+#define CAL_FLAT_MAX_HORIZONTAL_G 0.2f // |avg X|,|avg Y| must be below this to count as flat
+#define CAL_FLAT_MIN_Z_G 0.5f          // avg Z must be above this (rules out upside down/on edge)
+
+void performCalibration(bool includeAccel) {
+  DEBUG_PRINTLN(includeAccel ? "\n=== Starting Gyro + Accel Calibration ===" : "\n=== Starting Gyro Calibration ===");
+  DEBUG_PRINTLN("Keep device STATIONARY!");
+  debugEvent("CAL_START", includeAccel ? "gyro+accel" : "gyro");
+
   float gx = 0.0f, gy = 0.0f, gz = 0.0f;
   float ax_sum = 0.0f, ay_sum = 0.0f, az_sum = 0.0f;
+  float magMin = 100.0f, magMax = 0.0f;
   int16_t rx, ry, rz;
   int16_t acx, acy, acz;
-  
-  delay(1000);  // Wait for device to settle
-  
-  for (int i = 0; i < 3000; i++) {
-    if (i % 1000 == 0) {
-      DEBUG_PRINT("  Sample ");
-      DEBUG_PRINT(i);
-      DEBUG_PRINTLN("...");
-    }
+
+  if (includeAccel) delay(1000);  // Give the user a moment to let go of the device
+
+  for (int i = 0; i < CAL_SAMPLES; i++) {
     mpu.getMotion6(&acx, &acy, &acz, &rx, &ry, &rz);
-    
-    // Flash LED during calibration
     flashLedCalibration();
-    
-    // Accumulate gyro (degrees/s)
+
     gx += ((float)rx) * GYRO_SCALE;
     gy += ((float)ry) * GYRO_SCALE;
     gz += ((float)rz) * GYRO_SCALE;
-    
-    // Accumulate accel (g's)
-    ax_sum += ((float)acx) * ACCEL_SCALE;
-    ay_sum += ((float)acy) * ACCEL_SCALE;
-    az_sum += ((float)acz) * ACCEL_SCALE;
+
+    float fax = ((float)acx) * ACCEL_SCALE;
+    float fay = ((float)acy) * ACCEL_SCALE;
+    float faz = ((float)acz) * ACCEL_SCALE;
+    ax_sum += fax;
+    ay_sum += fay;
+    az_sum += faz;
+    float mag = sqrtf(fax * fax + fay * fay + faz * faz);
+    if (mag < magMin) magMin = mag;
+    if (mag > magMax) magMax = mag;
   }
-  
-  // Turn LED off when done
+
   ledcWrite(LED_PWM_CHANNEL, 0);
-  
-  // Calculate average gyro offsets (in degrees/s)
-  gyroXoffset = gx / 3000.0f;
-  gyroYoffset = gy / 3000.0f;
-  gyroZoffset = gz / 3000.0f;
-  
-  // Calculate average accel offsets (in g's)
-  // When flat and stationary, expected reading is (0, 0, 1g)
-  accelXoffset = ax_sum / 3000.0f;         // Expected ~0, offset = actual
-  accelYoffset = ay_sum / 3000.0f;         // Expected ~0, offset = actual
-  accelZoffset = (az_sum / 3000.0f) - 1.0f; // Expected ~1g, offset = actual - 1.0
-  
-  DEBUG_PRINTLN("\nCalibration complete!");
-  DEBUG_PRINTLN("Gyro offsets:");
-  DEBUG_PRINT("  X: "); DEBUG_PRINT(gyroXoffset); DEBUG_PRINTLN(" deg/s");
-  DEBUG_PRINT("  Y: "); DEBUG_PRINT(gyroYoffset); DEBUG_PRINTLN(" deg/s");
-  DEBUG_PRINT("  Z: "); DEBUG_PRINT(gyroZoffset); DEBUG_PRINTLN(" deg/s");
-  DEBUG_PRINTLN("Accel offsets:");
-  DEBUG_PRINT("  X: "); DEBUG_PRINT(accelXoffset); DEBUG_PRINTLN(" g");
-  DEBUG_PRINT("  Y: "); DEBUG_PRINT(accelYoffset); DEBUG_PRINTLN(" g");
-  DEBUG_PRINT("  Z: "); DEBUG_PRINT(accelZoffset); DEBUG_PRINTLN(" g");
-  
+
+  if (magMax - magMin > CAL_MAX_ACCEL_RANGE_G) {
+    char details[48];
+    snprintf(details, sizeof(details), "moved,range=%.3fg", magMax - magMin);
+    DEBUG_PRINTLN("Calibration ABORTED: device moved during sampling");
+    debugEvent("CAL_ABORTED", details);
+    return;
+  }
+
+  gyroXoffset = gx / CAL_SAMPLES;
+  gyroYoffset = gy / CAL_SAMPLES;
+  gyroZoffset = gz / CAL_SAMPLES;
+
+  const char* accelResult = "kept";
+  if (includeAccel) {
+    float avgX = ax_sum / CAL_SAMPLES;
+    float avgY = ay_sum / CAL_SAMPLES;
+    float avgZ = az_sum / CAL_SAMPLES;
+    bool flat = fabsf(avgX) < CAL_FLAT_MAX_HORIZONTAL_G && fabsf(avgY) < CAL_FLAT_MAX_HORIZONTAL_G &&
+                avgZ > CAL_FLAT_MIN_Z_G;
+    if (flat) {
+      accelXoffset = avgX;          // Expected ~0
+      accelYoffset = avgY;          // Expected ~0
+      accelZoffset = avgZ - 1.0f;   // Expected ~1g
+      accelResult = "updated";
+    } else {
+      accelResult = "skipped_not_flat";
+      DEBUG_PRINTLN("Accel offsets NOT updated: device is not lying flat");
+    }
+  }
+
   saveCalibrationOffsets(gyroXoffset, gyroYoffset, gyroZoffset, accelXoffset, accelYoffset, accelZoffset);
-  DEBUG_PRINTLN("Offsets saved to persistent storage");
   calibrationComplete = true;
-  
-  DEBUG_PRINTLN("Resuming normal operation in 3 seconds...");
-  delay(3000);
+  DEBUG_PRINT("Calibration complete, accel offsets ");
+  DEBUG_PRINTLN(accelResult);
+  {
+    char details[140];
+    snprintf(details, sizeof(details), "accel=%s,accelOff=%.4f/%.4f/%.4f,gyroOff=%.3f/%.3f/%.3f",
+             accelResult, accelXoffset, accelYoffset, accelZoffset, gyroXoffset, gyroYoffset, gyroZoffset);
+    debugEvent("CAL_DONE", details);
+  }
 }
 
 // Mahony AHRS algorithm update (IMU version without magnetometer)
@@ -764,7 +802,7 @@ void detectRep(float velX, float velY, float velZ, float linearAccelMag, unsigne
       
     case REP_MOVING_UP:
       // Check for direction change to downward motion
-      if (isMoving && dominantAxisVelocity < -repVelocityThreshold * 1.2f && phaseDuration > REP_MIN_DURATION_MS) {
+      if (isMoving && dominantAxisVelocity < -repVelocityThreshold * 1.2f && phaseDuration > repMinPhaseMs) {
         repState = REP_MOVING_DOWN;
         repCount++;
         phaseStartTime = currentTime;
@@ -773,7 +811,7 @@ void detectRep(float velX, float velY, float velZ, float linearAccelMag, unsigne
       
     case REP_MOVING_DOWN:
       // Check for direction change to upward motion
-      if (isMoving && dominantAxisVelocity > repVelocityThreshold * 1.2f && phaseDuration > REP_MIN_DURATION_MS) {
+      if (isMoving && dominantAxisVelocity > repVelocityThreshold * 1.2f && phaseDuration > repMinPhaseMs) {
         repState = REP_MOVING_UP;
         phaseStartTime = currentTime;
       }
@@ -1143,6 +1181,8 @@ void enterOTAMode() {
   }
 }
 
+#include "wifi_debug.inc"
+
 // Enter deep sleep mode
 void enterDeepSleep() {
   DEBUG_PRINTLN("\n=== Entering Deep Sleep ===");
@@ -1254,6 +1294,11 @@ void setup() {
   #if ENABLE_SERIAL_DEBUG
   // Initialize Serial communication for debugging
   Serial.begin(115200);
+  // Never block on USB serial. The HW CDC driver switches to a 100ms TX timeout
+  // once a host has been seen; if USB is then unplugged (e.g. charged, then
+  // taken to work out) every print waits 100ms and the sensing loop stalls for
+  // seconds, wrecking dt/velocity integration and missing reps.
+  Serial.setTxTimeoutMs(0);
   
   // For ESP32-S3 with USB CDC, we need to wait for USB connection
   // This ensures serial output is actually sent and visible
@@ -1357,6 +1402,21 @@ void setup() {
   DEBUG_PRINTLN("Calling mpu.initialize()...");
   mpu.initialize();
   DEBUG_PRINTLN("MPU-6050 initialization complete");
+
+  // The MPU keeps its registers across ESP32 resets (it stays powered), and
+  // initialize() does not touch PWR_MGMT_2. If a previous sleep put the gyro
+  // into standby, it would stay off (reading exactly 0) after a reset/power-on,
+  // so always bring every sensor back up here — not only on motion wake.
+  mpu.setSleepEnabled(false);
+  mpu.setWakeCycleEnabled(false);
+  mpu.setStandbyXGyroEnabled(false);
+  mpu.setStandbyYGyroEnabled(false);
+  mpu.setStandbyZGyroEnabled(false);
+  mpu.setStandbyXAccelEnabled(false);
+  mpu.setStandbyYAccelEnabled(false);
+  mpu.setStandbyZAccelEnabled(false);
+  mpu.setTempSensorEnabled(true);
+  delay(100);  // gyro needs time to spin up after leaving standby
   
   // Test connection
   DEBUG_PRINT("Testing MPU-6050 connection... ");
@@ -1412,13 +1472,14 @@ void setup() {
     accelYoffset = 0.0f;
     accelZoffset = 0.0f;
     delay(2000);  // Give user time to read message and stabilize device
-    performCalibration();
+    performCalibration(true);
   }
   
 
   // Load wake-on-movement setting from persistent storage
   DEBUG_PRINTLN("\n--- Loading Wake on Movement Setting ---");
   loadWakeOnMovement();
+  loadWifiDebugMode();
 
   // Reset all state variables (critical after wake from sleep)
   DEBUG_PRINTLN("\n--- Resetting State Variables ---");
@@ -1556,6 +1617,10 @@ void setup() {
   pAdvertising->setMinPreferred(0x12);
   pAdvertising->start();
   DEBUG_PRINTLN("BLE advertising started");
+
+  if (wifiDebugMode) {
+    startWifiDebug();
+  }
   
   DEBUG_PRINTLN("\n=== Setup Complete ===");
   DEBUG_PRINTLN("Device is ready and advertising");
@@ -1567,6 +1632,18 @@ void loop() {
   
   // Update blue LED heartbeat pattern
   updateLedHeartbeat();
+
+  // Serial commands (always) and WiFi debug server (debug mode only)
+  handleSerialCommands();
+  serviceWifiDebug();
+
+  if (pendingDebugModeChange >= 0) {
+    saveWifiDebugMode(pendingDebugModeChange == 1);
+    DEBUG_PRINTLN(pendingDebugModeChange == 1 ? "WiFi debug mode ENABLED via BLE - rebooting"
+                                              : "WiFi debug mode DISABLED via BLE - rebooting");
+    delay(500);
+    ESP.restart();
+  }
   
   // Periodic diagnostic output every 2 seconds
   static unsigned long lastDiagnosticTime = 0;
@@ -1604,10 +1681,15 @@ void loop() {
   if (calibrationRequested) {
     calibrationRequested = false;
     DEBUG_PRINTLN("Starting BLE-requested calibration...");
-    performCalibration();
+    performCalibration(true);
     lastActivityTime = millis();  // Reset sleep timer after calibration
   }
   
+  // Never sleep while in WiFi debug mode
+  if (wifiDebugMode) {
+    lastActivityTime = currentTime;
+  }
+
   // Check for idle timeout and enter deep sleep
   if (currentTime - lastActivityTime > IDLE_TIMEOUT_MS) {
     DEBUG_PRINTLN("\n*** IDLE TIMEOUT - ENTERING DEEP SLEEP ***");
@@ -1638,6 +1720,12 @@ void loop() {
   // Read sensor data
   int16_t ax, ay, az, gx, gy, gz;
   mpu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+
+  dbg.valid = false;
+  dbg.t = currentTime;
+  dbg.dtMs = dt * 1000.0f;
+  dbg.ax = ax; dbg.ay = ay; dbg.az = az;
+  dbg.gx = gx; dbg.gy = gy; dbg.gz = gz;
   
   // Convert to physical units
   float rawAccelX = ax * ACCEL_SCALE - accelXoffset;  // in g's, offset-corrected
@@ -1672,9 +1760,16 @@ void loop() {
   //   lastDebugTime = currentTime;
   // }
 
-  // Skip integration on first iteration to avoid large dt error
-  if (firstIteration) {
+  // Skip integration on first iteration, or after any stall (calibration, etc.),
+  // to avoid integrating acceleration over a huge dt
+  if (firstIteration || dt > 0.1f) {
     firstIteration = false;
+    velocityX = velocityY = velocityZ = 0.0f;
+    if (dt > 0.1f) {
+      char details[24];
+      snprintf(details, sizeof(details), "%lums", (unsigned long)(dt * 1000.0f));
+      debugEvent("STALL", details);
+    }
   } else {
     // Update AHRS algorithm to get orientation
     MahonyAHRSupdateIMU(rawGyroX, rawGyroY, rawGyroZ, rawAccelX, rawAccelY, rawAccelZ, dt);
@@ -1691,7 +1786,7 @@ void loop() {
     // Use raw (pre-filter) accel magnitude — the EMA filter starts at 0 and
     // takes many iterations to converge to 1g, causing false "not stationary"
     float gyroMag = sqrt(rawGyroX*rawGyroX + rawGyroY*rawGyroY + rawGyroZ*rawGyroZ);
-    bool isStationary = (abs(rawAccelMagForSleep - 1.0f) < ACCEL_STATIONARY_THRESHOLD) && (gyroMag < GYRO_STATIONARY_THRESHOLD);
+    bool isStationary = (abs(rawAccelMagForSleep - 1.0f) < stationaryAccelThreshold) && (gyroMag < stationaryGyroThreshold);
 
     // Debug: Print stationary detection values every 2 seconds
     static unsigned long lastStationaryDebug = 0;
@@ -1734,11 +1829,13 @@ void loop() {
         unsigned long stillDuration = currentTime - lastStillTime;
         if (!calibrationComplete && stillDuration >= CALIBRATION_STILLNESS_MS) {
           // Device has been still for 4 minutes and not yet calibrated - perform calibration
-          performCalibration();
+          // (accel offsets only applied if it is lying flat)
+          performCalibration(true);
           lastStillTime = currentTime;  // Reset still time to avoid immediate recalibration
         } else if (calibrationComplete && stillDuration >= CALIBRATION_STILLNESS_MS) {
-          // Recalibrate periodically when device is still for 4 minutes
-          performCalibration();
+          // Recalibrate gyro bias periodically when device is still for 4 minutes.
+          // Gyro only: the device may be resting at any angle.
+          performCalibration(false);
           lastStillTime = currentTime;  // Reset still time
         }
       }
@@ -1757,9 +1854,9 @@ void loop() {
     velocityZ += linearAccelZ * dt;
 
     // Apply velocity damping to reduce drift (for real-time processing)
-    velocityX *= VELOCITY_DAMPING;
-    velocityY *= VELOCITY_DAMPING;
-    velocityZ *= VELOCITY_DAMPING;
+    velocityX *= velocityDamping;
+    velocityY *= velocityDamping;
+    velocityZ *= velocityDamping;
 
     // Zero out very small velocities (noise threshold)
     if (abs(velocityX) < VELOCITY_THRESHOLD) velocityX = 0.0f;
@@ -1789,7 +1886,31 @@ void loop() {
 
     // Detect workout reps based on velocity and acceleration patterns
     float linearAccelMag = sqrt(linearAccelX*linearAccelX + linearAccelY*linearAccelY + linearAccelZ*linearAccelZ) / 9.81f;
+    int repsBefore = repCount;
+    RepState stateBefore = repState;
     detectRep(velocityX, velocityY, velocityZ, linearAccelMag, currentTime);
+
+    // Capture everything for the WiFi debug stream
+    dbg.fax = rawAccelX; dbg.fay = rawAccelY; dbg.faz = rawAccelZ;
+    dbg.linX = linearAccelX; dbg.linY = linearAccelY; dbg.linZ = linearAccelZ;
+    dbg.velX = velocityX; dbg.velY = velocityY; dbg.velZ = velocityZ;
+    dbg.linMag = linearAccelMag;
+    dbg.gyroMag = gyroMag;
+    dbg.rawMagDev = abs(rawAccelMagForSleep - 1.0f);
+    dbg.stationary = isStationary;
+    dbg.moving = (sqrt(velocityX*velocityX + velocityY*velocityY + velocityZ*velocityZ) > repVelocityThreshold) &&
+                 (linearAccelMag > repAccelThreshold);
+    dbg.valid = true;
+    if (repState != stateBefore) {
+      char details[40];
+      snprintf(details, sizeof(details), "%s>%s", repStateName(stateBefore), repStateName(repState));
+      debugEvent("STATE", details);
+    }
+    if (repCount != repsBefore) {
+      char details[20];
+      snprintf(details, sizeof(details), "%d", repCount);
+      debugEvent("REP", details);
+    }
     
     // Track duration for vibration-based activities (like treadmill)
     trackDuration(linearAccelMag, currentTime);
@@ -1857,6 +1978,8 @@ void loop() {
     pBatteryCharacteristic->setValue(batteryData);
     pBatteryCharacteristic->notify();
   }
+
+  debugEmitSample();
 
   // Short delay for high-frequency position calculation
   delay(INTEGRATION_INTERVAL_MS);
