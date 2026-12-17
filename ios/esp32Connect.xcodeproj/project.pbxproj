@@ -389,7 +389,7 @@
 					"FB_SONARKIT_ENABLED=1",
 				);
 				INFOPLIST_FILE = esp32Connect/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "Pavl-off";
+				INFOPLIST_KEY_CFBundleDisplayName = thingthatblocksyourappsuntilyouexercise;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.healthcare-fitness";
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -423,7 +423,7 @@
 				CURRENT_PROJECT_VERSION = 1.1;
 				DEVELOPMENT_TEAM = Y29YA968X5;
 				INFOPLIST_FILE = esp32Connect/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "Pavl-off";
+				INFOPLIST_KEY_CFBundleDisplayName = thingthatblocksyourappsuntilyouexercise;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.healthcare-fitness";
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = (
