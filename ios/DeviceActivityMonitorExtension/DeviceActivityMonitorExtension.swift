@@ -14,6 +14,38 @@ import os.log
 // Shared constants to ensure consistency between app and extension
 extension DeviceActivityName {
     static let workoutSchedule = Self("workoutSchedule")
+    static let exerciseSession = Self("exerciseSession")
+}
+
+extension ManagedSettingsStore.Name {
+    static let exerciseUnlock = Self("exerciseUnlock")
+}
+
+// Shield helpers — keep in sync with ScreenTimeManager.swift
+extension FamilyActivitySelection {
+    // True if the picker returned anything: apps, websites or whole categories
+    var hasAnyTokens: Bool {
+        !applicationTokens.isEmpty || !categoryTokens.isEmpty || !webDomainTokens.isEmpty
+    }
+}
+
+extension ManagedSettingsStore {
+    // Shield everything in the selection. App shields don't cover Safari:
+    // websites picked individually need `webDomains`, and a picked category
+    // needs `webDomainCategories` to block its websites as well as its apps.
+    func applyShields(for selection: FamilyActivitySelection) {
+        shield.applications = selection.applicationTokens.isEmpty ? nil : selection.applicationTokens
+        shield.applicationCategories = selection.categoryTokens.isEmpty ? nil : .specific(selection.categoryTokens)
+        shield.webDomains = selection.webDomainTokens.isEmpty ? nil : selection.webDomainTokens
+        shield.webDomainCategories = selection.categoryTokens.isEmpty ? nil : .specific(selection.categoryTokens)
+    }
+
+    func clearShields() {
+        shield.applications = nil
+        shield.applicationCategories = nil
+        shield.webDomains = nil
+        shield.webDomainCategories = nil
+    }
 }
 
 
@@ -21,6 +53,7 @@ extension DeviceActivityName {
 public class DeviceActivityMonitorExtension: DeviceActivityMonitor {
     private let logger = Logger(subsystem: "com.maslowcnc.Tides", category: "DeviceActivityMonitor")
     let store = ManagedSettingsStore()
+    let exerciseStore = ManagedSettingsStore(named: .exerciseUnlock)
 
     public override init() {
         super.init()
@@ -35,6 +68,8 @@ public class DeviceActivityMonitorExtension: DeviceActivityMonitor {
 
         if activity == .workoutSchedule {
             handleMidnightReset()
+        } else if activity == .exerciseSession {
+            // Nothing to do — the host app unlocked the apps when exercise began
         } else {
             logger.warning("Ignoring unknown activity: \(activity.rawValue, privacy: .public)")
         }
@@ -50,6 +85,8 @@ public class DeviceActivityMonitorExtension: DeviceActivityMonitor {
         if activity == .workoutSchedule {
             logger.log("Handling interval end as backup trigger")
             handleMidnightReset()
+        } else if activity == .exerciseSession {
+            handleExerciseSessionEnd()
         } else {
             logger.warning("Ignoring unknown activity: \(activity.rawValue, privacy: .public)")
         }
@@ -68,6 +105,53 @@ public class DeviceActivityMonitorExtension: DeviceActivityMonitor {
         }
     }
 
+    // An exercise session interval ended. If the host app is still refreshing the
+    // lease (user still exercising), roll over to a new interval; otherwise the app
+    // was suspended or killed mid-session, so relock the exercise-only apps.
+    private func handleExerciseSessionEnd() {
+        guard let userDefaults = UserDefaults(suiteName: "group.com.maslowcnc.Tides") else {
+            logger.error("Failed to access App Group UserDefaults")
+            return
+        }
+
+        let leaseExpires = userDefaults.object(forKey: "exerciseLeaseExpires") as? Date ?? .distantPast
+        if leaseExpires > Date() {
+            logger.log("Exercise lease still valid — extending session")
+            let calendar = Calendar.current
+            let components: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
+            let start = Date()
+            let schedule = DeviceActivitySchedule(
+                intervalStart: calendar.dateComponents(components, from: start),
+                intervalEnd: calendar.dateComponents(components, from: start.addingTimeInterval(15 * 60)),
+                repeats: false
+            )
+            do {
+                try DeviceActivityCenter().startMonitoring(.exerciseSession, during: schedule)
+                return
+            } catch {
+                logger.error("Failed to extend exercise session: \(error.localizedDescription, privacy: .public) — relocking")
+            }
+        }
+
+        logger.log("Exercise lease expired — relocking exercise-only apps")
+        reapplyExerciseShields(userDefaults: userDefaults)
+    }
+
+    private func reapplyExerciseShields(userDefaults: UserDefaults) {
+        guard userDefaults.bool(forKey: "hasExerciseUnlockSelection"),
+              let data = userDefaults.data(forKey: "savedExerciseUnlockSelection") else {
+            return
+        }
+
+        do {
+            let selection = try JSONDecoder().decode(FamilyActivitySelection.self, from: data)
+            exerciseStore.applyShields(for: selection)
+            logger.log("Reapplied exercise-only shields for \(selection.applicationTokens.count) apps, \(selection.categoryTokens.count) categories, \(selection.webDomainTokens.count) websites")
+        } catch {
+            logger.error("Failed to decode exercise-only selection: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     // Handle the midnight reset - re-enable app blocking for the new day
     private func handleMidnightReset() {
         logger.log("Midnight reset triggered - checking if shields should be reapplied")
@@ -79,6 +163,12 @@ public class DeviceActivityMonitorExtension: DeviceActivityMonitor {
         }
 
         logger.log("Successfully accessed App Group UserDefaults")
+
+        // Safety net: relock exercise-only apps unless an exercise session is live
+        let leaseExpires = userDefaults.object(forKey: "exerciseLeaseExpires") as? Date ?? .distantPast
+        if leaseExpires < Date() {
+            reapplyExerciseShields(userDefaults: userDefaults)
+        }
 
         // Log UserDefaults state for debugging
         let hasAppSelectionFlag = userDefaults.bool(forKey: "hasAppSelection")
@@ -108,8 +198,7 @@ public class DeviceActivityMonitorExtension: DeviceActivityMonitor {
                 // again here is a no-op safety net in case this callback fires
                 // before the host app has had a chance to run.
                 logger.log("Workout already completed today - clearing shields")
-                store.shield.applications = nil
-                store.shield.applicationCategories = nil
+                store.clearShields()
             }
         } else {
             // No workout completion recorded, reapply shields
@@ -142,20 +231,14 @@ public class DeviceActivityMonitorExtension: DeviceActivityMonitor {
 
             logger.log("Decoded selection: \(selection.applicationTokens.count) apps, \(selection.categoryTokens.count) categories, \(selection.webDomainTokens.count) web domains")
 
-            // Apply shields
-            if !selection.applicationTokens.isEmpty {
-                store.shield.applications = selection.applicationTokens
-                logger.log("Reapplied shields for \(selection.applicationTokens.count) apps")
-            }
-
-            if !selection.categoryTokens.isEmpty {
-                store.shield.applicationCategories = .specific(selection.categoryTokens)
-                logger.log("Reapplied shields for \(selection.categoryTokens.count) categories")
-            }
-
-            if selection.applicationTokens.isEmpty && selection.categoryTokens.isEmpty {
+            guard selection.hasAnyTokens else {
                 logger.warning("Selection decoded but contains no tokens")
+                return
             }
+
+            // Apply shields to apps, websites and categories
+            store.applyShields(for: selection)
+            logger.log("Reapplied shields for \(selection.applicationTokens.count) apps, \(selection.categoryTokens.count) categories, \(selection.webDomainTokens.count) websites")
 
         } catch {
             logger.error("Failed to decode selection: \(error.localizedDescription, privacy: .public)")

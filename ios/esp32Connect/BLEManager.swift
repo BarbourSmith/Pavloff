@@ -275,6 +275,11 @@ extension BLEManager: CBCentralManagerDelegate {
             if central.state != .poweredOn && self.isScanning {
                 self.stopScanning()
             }
+
+            // Bluetooth off drops all sensor connections without disconnect callbacks
+            if central.state != .poweredOn && central.state != .unknown {
+                Task { @MainActor in ScreenTimeManager.shared.exerciseEnded() }
+            }
         }
     }
     
@@ -328,6 +333,11 @@ extension BLEManager: CBCentralManagerDelegate {
             self.characteristicMap.removeValue(forKey: peripheral.identifier)
             self.deviceDataMap.removeValue(forKey: peripheral.identifier)
             self.connectionStatuses.removeValue(forKey: peripheral.identifier)
+
+            // The sensor disconnects when it deep-sleeps after motion stops
+            if self.connectedPeripherals.isEmpty {
+                Task { @MainActor in ScreenTimeManager.shared.exerciseEnded() }
+            }
         }
     }
 }
@@ -524,6 +534,13 @@ extension BLEManager: CBPeripheralDelegate {
 
                 deviceData.lastUpdate = Date()
                 self.deviceDataMap[peripheral.identifier] = deviceData
+            }
+
+            // The duration characteristic carries the sensor's vibration-based
+            // ACTIVE/IDLE state — use it to unlock exercise-only apps
+            if characteristic.uuid == self.durationCharUUID {
+                let isActive = sensorData.state.uppercased() == "ACTIVE"
+                Task { @MainActor in ScreenTimeManager.shared.exerciseStateReceived(isActive: isActive) }
             }
         }
     }

@@ -39,6 +39,10 @@
 	<string>We need Bluetooth to communicate with your ESP32 device and stream accelerometer and gyroscope data.</string>
 	<key>NSFamilyControlsUsageDescription</key>
 	<string>This app uses Screen Time to help you stay focused by blocking selected apps until you complete your daily workout.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>bluetooth-central</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

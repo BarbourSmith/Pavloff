@@ -15,6 +15,41 @@ import os.log
 // Shared constants to ensure consistency between app and extension
 extension DeviceActivityName {
     static let workoutSchedule = Self("workoutSchedule")
+    static let exerciseSession = Self("exerciseSession")
+}
+
+extension ManagedSettingsStore.Name {
+    // Separate store for apps that are blocked at all times except while exercising.
+    // Shields from multiple stores combine, so this never interferes with the
+    // daily "block until workout" shields held in the default store.
+    static let exerciseUnlock = Self("exerciseUnlock")
+}
+
+// Shield helpers — keep in sync with DeviceActivityMonitorExtension.swift
+extension FamilyActivitySelection {
+    // True if the picker returned anything: apps, websites or whole categories
+    var hasAnyTokens: Bool {
+        !applicationTokens.isEmpty || !categoryTokens.isEmpty || !webDomainTokens.isEmpty
+    }
+}
+
+extension ManagedSettingsStore {
+    // Shield everything in the selection. App shields don't cover Safari:
+    // websites picked individually need `webDomains`, and a picked category
+    // needs `webDomainCategories` to block its websites as well as its apps.
+    func applyShields(for selection: FamilyActivitySelection) {
+        shield.applications = selection.applicationTokens.isEmpty ? nil : selection.applicationTokens
+        shield.applicationCategories = selection.categoryTokens.isEmpty ? nil : .specific(selection.categoryTokens)
+        shield.webDomains = selection.webDomainTokens.isEmpty ? nil : selection.webDomainTokens
+        shield.webDomainCategories = selection.categoryTokens.isEmpty ? nil : .specific(selection.categoryTokens)
+    }
+
+    func clearShields() {
+        shield.applications = nil
+        shield.applicationCategories = nil
+        shield.webDomains = nil
+        shield.webDomainCategories = nil
+    }
 }
 
 
@@ -28,7 +63,7 @@ class ScreenTimeManager: ObservableObject {
     @Published var selectedApps: FamilyActivitySelection = FamilyActivitySelection() {
         didSet {
             // Save the fact that we have a selection
-            let hasSelection = !selectedApps.applicationTokens.isEmpty || !selectedApps.categoryTokens.isEmpty
+            let hasSelection = selectedApps.hasAnyTokens
             userDefaults.set(hasSelection, forKey: "hasAppSelection")
 
             // Persist the selection for app restarts
@@ -36,11 +71,33 @@ class ScreenTimeManager: ObservableObject {
         }
     }
 
+    // Apps blocked at all times EXCEPT while exercising (sensor connected and streaming)
+    @Published var exerciseUnlockApps: FamilyActivitySelection = FamilyActivitySelection() {
+        didSet {
+            let hasSelection = exerciseUnlockApps.hasAnyTokens
+            userDefaults.set(hasSelection, forKey: "hasExerciseUnlockSelection")
+            saveExerciseUnlockSelection()
+        }
+    }
+
+    // True while exercise-only apps are currently unshielded
+    @Published private(set) var isExerciseUnlocked = false
+
     private let store = ManagedSettingsStore()
+    private let exerciseStore = ManagedSettingsStore(named: .exerciseUnlock)
     private let center = AuthorizationCenter.shared
     private let activityCenter = DeviceActivityCenter()
 
     private let scheduleId = DeviceActivityName.workoutSchedule
+    private let exerciseSessionId = DeviceActivityName.exerciseSession
+
+    // How long exercise-only apps stay unlocked after the sensor last reported
+    // ACTIVE. Gives a short grace period for brief pauses (e.g. adjusting the
+    // treadmill) before the apps relock.
+    private let exerciseLeaseDuration: TimeInterval = 30
+    private var lastLeaseWrite: Date = .distantPast
+    private var exerciseLeaseExpires: Date = .distantPast
+    private var exerciseLeaseTimer: Timer?
 
     // Use App Group UserDefaults for sharing data with extension
     private let userDefaults: UserDefaults = {
@@ -60,13 +117,21 @@ class ScreenTimeManager: ObservableObject {
 
         // Load persisted selection
         loadSelection()
+        loadExerciseUnlockSelection()
 
-        logger.log("After loadSelection, tokens count: apps=\(self.selectedApps.applicationTokens.count), categories=\(self.selectedApps.categoryTokens.count)")
+        // The app was just launched, so we can't be mid-exercise yet — make sure
+        // exercise-only apps are shielded. Sensor data will unlock them again.
+        if hasExerciseUnlockAppsSelected {
+            applyExerciseShields()
+            activityCenter.stopMonitoring([exerciseSessionId])
+        }
+
+        logger.log("After loadSelection, tokens count: apps=\(self.selectedApps.applicationTokens.count), categories=\(self.selectedApps.categoryTokens.count), webDomains=\(self.selectedApps.webDomainTokens.count)")
 
         // If we have a saved selection, ensure monitoring is active and shields are applied
         if hasAppsSelected {
             logger.log("Has app selection flag is true")
-            if !selectedApps.applicationTokens.isEmpty || !selectedApps.categoryTokens.isEmpty {
+            if selectedApps.hasAnyTokens {
                 logger.log("Tokens are available, checking monitoring state")
 
                 // Only start monitoring if it isn't already running. Every call to
@@ -89,10 +154,7 @@ class ScreenTimeManager: ObservableObject {
                 // process starts (app launch, foreground, or system restart).
                 if !isWorkoutCompletedToday() {
                     logger.log("Workout not completed today — applying shields proactively on init")
-                    store.shield.applications = selectedApps.applicationTokens
-                    if !selectedApps.categoryTokens.isEmpty {
-                        store.shield.applicationCategories = .specific(selectedApps.categoryTokens)
-                    }
+                    store.applyShields(for: selectedApps)
                 } else {
                     logger.log("Workout already completed today — leaving shields off")
                 }
@@ -176,24 +238,21 @@ class ScreenTimeManager: ObservableObject {
         }
 
         // Try to reload selection if tokens are empty
-        if selectedApps.applicationTokens.isEmpty && selectedApps.categoryTokens.isEmpty {
+        if !selectedApps.hasAnyTokens {
             logger.log("Tokens are empty, attempting to reload selection...")
             loadSelection()
 
             // If still empty after reload, the tokens have expired
-            if selectedApps.applicationTokens.isEmpty && selectedApps.categoryTokens.isEmpty {
+            if !selectedApps.hasAnyTokens {
                 logger.warning("Tokens could not be restored from storage — user may need to reselect apps")
                 return
             }
         }
 
         // Set shields if we have selection tokens in memory
-        if !selectedApps.applicationTokens.isEmpty || !selectedApps.categoryTokens.isEmpty {
-            // Set shields for selected apps
-            store.shield.applications = selectedApps.applicationTokens
-            if !selectedApps.categoryTokens.isEmpty {
-                store.shield.applicationCategories = .specific(selectedApps.categoryTokens)
-            }
+        if selectedApps.hasAnyTokens {
+            // Set shields for selected apps, websites and categories
+            store.applyShields(for: selectedApps)
 
             // Only start monitoring if it isn't already running. Calling
             // stopMonitoring + startMonitoring mid-interval (e.g. on every
@@ -205,7 +264,7 @@ class ScreenTimeManager: ObservableObject {
                 setupDailyMonitoring()
             }
 
-            logger.log("App blocking enabled with \(self.selectedApps.applicationTokens.count) apps and \(self.selectedApps.categoryTokens.count) categories")
+            logger.log("App blocking enabled with \(self.selectedApps.applicationTokens.count) apps, \(self.selectedApps.categoryTokens.count) categories and \(self.selectedApps.webDomainTokens.count) websites")
         }
     }
 
@@ -273,20 +332,161 @@ class ScreenTimeManager: ObservableObject {
         // that have built-in App Limits, even when those apps have 0 actual usage.
         // The already-running monitoring schedule will fire intervalDidStart at
         // midnight to re-enable blocking for the next day.
-        store.shield.applications = nil
-        store.shield.applicationCategories = nil
+        store.clearShields()
 
         logger.log("App blocking disabled — workout completed!")
     }
 
     // Check if blocking is currently active
     var isBlockingEnabled: Bool {
-        return store.shield.applications != nil || store.shield.applicationCategories != nil
+        let shield = store.shield
+        return shield.applications != nil || shield.applicationCategories != nil
+            || shield.webDomains != nil || shield.webDomainCategories != nil
     }
 
     // Check if we have apps selected
     var hasAppsSelected: Bool {
         return userDefaults.bool(forKey: "hasAppSelection")
+    }
+
+    // MARK: - Exercise-only apps (blocked except while exercising)
+
+    var hasExerciseUnlockAppsSelected: Bool {
+        return userDefaults.bool(forKey: "hasExerciseUnlockSelection")
+    }
+
+    private func saveExerciseUnlockSelection() {
+        if let data = try? JSONEncoder().encode(exerciseUnlockApps) {
+            userDefaults.set(data, forKey: "savedExerciseUnlockSelection")
+            logger.log("Exercise-only selection saved to App Group")
+        } else {
+            logger.error("Failed to encode exercise-only selection")
+        }
+    }
+
+    private func loadExerciseUnlockSelection() {
+        guard let data = userDefaults.data(forKey: "savedExerciseUnlockSelection") else { return }
+        do {
+            exerciseUnlockApps = try JSONDecoder().decode(FamilyActivitySelection.self, from: data)
+            logger.log("Exercise-only selection loaded: \(self.exerciseUnlockApps.applicationTokens.count) apps, \(self.exerciseUnlockApps.categoryTokens.count) categories, \(self.exerciseUnlockApps.webDomainTokens.count) websites")
+        } catch {
+            logger.error("Failed to decode exercise-only selection: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func applyExerciseShields() {
+        exerciseStore.applyShields(for: exerciseUnlockApps)
+        isExerciseUnlocked = false
+    }
+
+    // Call after the exercise-only picker is dismissed
+    func exerciseUnlockSelectionChanged() {
+        guard hasExerciseUnlockAppsSelected else { return }
+        if isExerciseUnlocked {
+            // Already exercising — keep the new selection unlocked, but remember the
+            // tokens so the extension can reapply them if the session lapses
+            return
+        }
+        applyExerciseShields()
+        logger.log("Exercise-only shields applied for new selection")
+    }
+
+    // Called on every duration packet from the sensor. `isActive` is the sensor's
+    // vibration-based ACTIVE/IDLE state (the same signal used for duration exercises).
+    // ACTIVE unlocks exercise-only apps and extends the lease; once the sensor has
+    // been IDLE longer than the lease, the apps relock.
+    func exerciseStateReceived(isActive: Bool) {
+        guard hasExerciseUnlockAppsSelected else { return }
+
+        let now = Date()
+        guard isActive else {
+            if isExerciseUnlocked && exerciseLeaseExpires < now {
+                logger.log("Sensor idle past grace period — relocking")
+                exerciseEnded()
+            }
+            return
+        }
+
+        // Packets arrive twice a second; only do the work periodically
+        guard !isExerciseUnlocked || now.timeIntervalSince(lastLeaseWrite) > 10 else { return }
+
+        exerciseLeaseExpires = now.addingTimeInterval(exerciseLeaseDuration)
+        userDefaults.set(exerciseLeaseExpires, forKey: "exerciseLeaseExpires")
+        lastLeaseWrite = now
+
+        // Safety net in case this app is suspended or killed mid-session: the
+        // monitor extension relocks the apps when this interval ends unless the
+        // lease is still being refreshed. If the session is gone, the extension
+        // may have relocked while we were suspended, so unlock again.
+        let sessionActive = activityCenter.activities.contains(exerciseSessionId)
+        if !sessionActive {
+            startExerciseSessionMonitoring()
+        }
+
+        if !isExerciseUnlocked || !sessionActive {
+            exerciseStore.clearShields()
+            isExerciseUnlocked = true
+            logger.log("Exercise detected — exercise-only apps unlocked")
+            startExerciseLeaseTimer()
+        }
+    }
+
+    // Called when the sensor disconnects or Bluetooth turns off
+    func exerciseEnded() {
+        exerciseLeaseTimer?.invalidate()
+        exerciseLeaseTimer = nil
+        exerciseLeaseExpires = .distantPast
+        lastLeaseWrite = .distantPast
+        userDefaults.removeObject(forKey: "exerciseLeaseExpires")
+        activityCenter.stopMonitoring([exerciseSessionId])
+
+        guard hasExerciseUnlockAppsSelected, isExerciseUnlocked else { return }
+        applyExerciseShields()
+        logger.log("Exercise ended — exercise-only apps locked")
+    }
+
+    // Relock if packets stop arriving without a disconnect callback (while the app is running)
+    private func startExerciseLeaseTimer() {
+        exerciseLeaseTimer?.invalidate()
+        exerciseLeaseTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.exerciseLeaseExpires < Date() {
+                    self.logger.log("Exercise lease expired — relocking")
+                    self.exerciseEnded()
+                }
+            }
+        }
+    }
+
+    private func startExerciseSessionMonitoring() {
+        // DeviceActivity requires intervals of at least 15 minutes
+        let calendar = Calendar.current
+        let components: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
+        let start = Date()
+        let end = start.addingTimeInterval(15 * 60)
+        let schedule = DeviceActivitySchedule(
+            intervalStart: calendar.dateComponents(components, from: start),
+            intervalEnd: calendar.dateComponents(components, from: end),
+            repeats: false
+        )
+        do {
+            try activityCenter.startMonitoring(exerciseSessionId, during: schedule)
+            logger.log("Exercise session monitoring started (15 min)")
+        } catch {
+            logger.error("Failed to start exercise session monitoring: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    // Clear the exercise-only selection
+    func clearExerciseUnlockSelection() {
+        exerciseUnlockApps = FamilyActivitySelection()
+        exerciseEnded()
+        exerciseStore.clearShields()
+        isExerciseUnlocked = false
+        userDefaults.set(false, forKey: "hasExerciseUnlockSelection")
+        userDefaults.removeObject(forKey: "savedExerciseUnlockSelection")
+        logger.log("Exercise-only selection cleared")
     }
 
     // Clear all selected apps

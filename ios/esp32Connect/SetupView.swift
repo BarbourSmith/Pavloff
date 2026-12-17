@@ -16,6 +16,7 @@ struct SetupView: View {
     @Environment(\.dismiss) var dismiss
     @StateObject private var screenTimeManager = ScreenTimeManager.shared
     @State private var showingAppPicker = false
+    @State private var showingExerciseAppPicker = false
     @State private var showingAddExercise = false
     @State private var showingFirmwareUpdate = false
     @State private var showingCalibrationConfirm = false
@@ -275,8 +276,7 @@ struct SetupView: View {
                                 }
                                 
                                 // Show selected apps count and clear button
-                                if !screenTimeManager.selectedApps.applicationTokens.isEmpty || 
-                                   !screenTimeManager.selectedApps.categoryTokens.isEmpty ||
+                                if screenTimeManager.selectedApps.hasAnyTokens ||
                                    screenTimeManager.hasAppsSelected {
                                     HStack {
                                         Image(systemName: "checkmark.circle.fill")
@@ -323,6 +323,73 @@ struct SetupView: View {
                         .background(Color.white)
                         .cornerRadius(12)
                         .shadow(color: Color.black.opacity(0.1), radius: 5, x: 0, y: 2)
+
+                        // Exercise-Only Apps Section
+                        if screenTimeManager.isAuthorized {
+                            VStack(alignment: .leading, spacing: 15) {
+                                Text("Exercise-Only Apps")
+                                    .font(.headline)
+                                    .fontWeight(.bold)
+                                    .padding(.top, 10)
+
+                                Text("Block these apps at all times except while you're exercising with the sensor — for example, Netflix only on the treadmill")
+                                    .font(.subheadline)
+                                    .foregroundColor(.gray)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                Button(action: {
+                                    showingExerciseAppPicker = true
+                                }) {
+                                    HStack {
+                                        Image(systemName: "figure.run")
+                                        Text("Select Exercise-Only Apps")
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption)
+                                            .foregroundColor(.gray)
+                                    }
+                                    .fontWeight(.semibold)
+                                    .frame(maxWidth: .infinity)
+                                    .padding()
+                                    .background(Color.blue.opacity(0.1))
+                                    .foregroundColor(.blue)
+                                    .cornerRadius(8)
+                                }
+
+                                if screenTimeManager.hasExerciseUnlockAppsSelected {
+                                    HStack {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundColor(.green)
+                                        Text("Apps selected for exercise-only use")
+                                            .font(.subheadline)
+                                            .foregroundColor(.green)
+                                        Spacer()
+                                    }
+
+                                    // Clear selection button - requires 30 second hold
+                                    HoldToConfirmButton(
+                                        title: "Hold to Clear Selection",
+                                        holdDuration: 30.0,
+                                        backgroundColor: Color.red.opacity(0.15),
+                                        foregroundColor: .red,
+                                        icon: "xmark.circle.fill"
+                                    ) {
+                                        screenTimeManager.clearExerciseUnlockSelection()
+                                    }
+                                    .padding(.horizontal, 0)
+                                }
+                            }
+                            .padding()
+                            .background(Color.white)
+                            .cornerRadius(12)
+                            .shadow(color: Color.black.opacity(0.1), radius: 5, x: 0, y: 2)
+                            .familyActivityPicker(isPresented: $showingExerciseAppPicker, selection: $screenTimeManager.exerciseUnlockApps)
+                            .onChange(of: showingExerciseAppPicker) { isPresented in
+                                if !isPresented {
+                                    screenTimeManager.exerciseUnlockSelectionChanged()
+                                }
+                            }
+                        }
 
                         // Firmware Update Section
                         if bleManager != nil && deviceId != nil {
@@ -459,7 +526,7 @@ struct SetupView: View {
             .onChange(of: showingAppPicker) { isPresented in
                 // When app picker is dismissed and apps are selected, apply shields immediately
                 if !isPresented && screenTimeManager.isAuthorized {
-                    if !screenTimeManager.selectedApps.applicationTokens.isEmpty || !screenTimeManager.selectedApps.categoryTokens.isEmpty {
+                    if screenTimeManager.selectedApps.hasAnyTokens {
                         screenTimeManager.enableAppBlocking()
                     }
                 }

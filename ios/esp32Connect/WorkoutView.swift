@@ -139,6 +139,22 @@ struct WorkoutView: View {
                         .background(workoutStartedToday ? Color.green.opacity(0.3) : Color.orange.opacity(0.3))
                         .cornerRadius(12)
                     }
+
+                    // Exercise-only apps status
+                    if screenTimeManager.isAuthorized && screenTimeManager.hasExerciseUnlockAppsSelected {
+                        HStack(spacing: 6) {
+                            Image(systemName: screenTimeManager.isExerciseUnlocked ? "figure.run" : "lock.fill")
+                                .font(.caption)
+                            Text(screenTimeManager.isExerciseUnlocked ? "Exercise Apps Unlocked" : "Exercise Apps Locked")
+                                .font(.caption)
+                                .fontWeight(.semibold)
+                        }
+                        .foregroundColor(.white.opacity(0.9))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(screenTimeManager.isExerciseUnlocked ? Color.green.opacity(0.3) : Color.orange.opacity(0.3))
+                        .cornerRadius(12)
+                    }
                 }
                 .padding()
                 .frame(maxWidth: .infinity)
