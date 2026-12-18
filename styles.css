@@ -131,9 +131,24 @@ h2 {
   color: #ffffff;
 }
 
+.button.primary:hover {
+  background: var(--primary-strong);
+}
+
 .button.secondary {
   border: 1px solid #d0d7e8;
+  background: #ffffff;
   color: var(--text);
+}
+
+.button.secondary:hover {
+  border-color: #b6c2da;
+  background: #f8fafc;
+}
+
+:focus-visible {
+  outline: 3px solid #93c5fd;
+  outline-offset: 2px;
 }
 
 .card {
@@ -262,6 +277,7 @@ li + li {
 
 .step-image {
   width: 100%;
+  height: auto;
   max-width: 320px;
   aspect-ratio: 4 / 3;
   object-fit: cover;
@@ -345,4 +361,54 @@ li + li {
   color: var(--muted);
   font-size: 0.95rem;
   line-height: 1.6;
+}
+
+.section-title {
+  text-align: center;
+  margin-bottom: 32px;
+}
+
+.how-it-works .section-title {
+  margin-bottom: 8px;
+}
+
+.section-subtitle {
+  text-align: center;
+  color: var(--muted);
+  margin-bottom: 40px;
+  font-size: 1.1rem;
+}
+
+.footer-links {
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.footer-links a {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.footer-links a:hover {
+  color: var(--text);
+}
+
+/* Phones: the long name wraps, so keep the header compact and let it scroll away */
+@media (max-width: 600px) {
+  .site-header {
+    position: static;
+    gap: 12px;
+    padding: 12px 16px;
+  }
+
+  .brand {
+    font-size: 0.95rem;
+  }
+
+  nav a {
+    padding: 8px 10px;
+    white-space: nowrap;
+  }
 }
